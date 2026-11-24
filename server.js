@@ -1051,11 +1051,22 @@ async function connectToWhatsApp() {
         const canJid = resolveCanonicalJid({ remoteJid: rawRemoteJid });
 
         try {
+            // 1. Atualiza na tabela de mensagens
             await supabase
                 .from('whatsapp_messages')
                 .update({ status: statusStr })
                 .eq('tenant_id', TENANT_ID)
                 .eq('message_id', msgId);
+
+            // 2. Atualiza na lista de conversas para refletir o status de leitura/entrega (ticks)
+            await supabase
+                .from('whatsapp_chats')
+                .update({ 
+                    last_message_status: statusStr,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('tenant_id', TENANT_ID)
+                .or(`chat_jid.eq.${canJid},chat_jid.eq.${rawRemoteJid}`);
         } catch (e) {
             console.error('[updateMessageStatus] Erro:', e.message);
         }
@@ -1076,7 +1087,9 @@ async function connectToWhatsApp() {
     sock.ev.on('message-receipt.update', (receiptUpdates) => {
         if (!Array.isArray(receiptUpdates)) return;
         for (const { key, receipt } of receiptUpdates) {
-            const s = receipt.readTimestamp ? 'READ' : (receipt.receiptTimestamp ? 'DELIVERED' : 'SENT');
+            const isRead = Boolean(receipt.readTimestamp || (receipt.readTimestamp && Number(receipt.readTimestamp) > 0));
+            const isDelivered = Boolean(receipt.receiptTimestamp || (receipt.receiptTimestamp && Number(receipt.receiptTimestamp) > 0));
+            const s = isRead ? 'READ' : (isDelivered ? 'DELIVERED' : 'SENT');
             updateMessageStatus(key.id, key.remoteJid, s);
         }
     });
@@ -1495,10 +1508,11 @@ app.get('/api/whatsapp/group-metadata', async (req, res) => {
 // Endpoint de Avatar do WhatsApp (Foto do contato ou grupo)
 app.get('/api/whatsapp/avatar', async (req, res) => {
     const jid = req.query.jid;
+    const forceRefresh = req.query.refresh === 'true';
     if (!jid) return res.status(400).json({ url: null });
 
     try {
-        if (profilePicsMap.has(jid) && profilePicsMap.get(jid)) {
+        if (!forceRefresh && profilePicsMap.has(jid) && profilePicsMap.get(jid)) {
             return res.json({ url: profilePicsMap.get(jid) });
         }
 
@@ -1529,6 +1543,17 @@ app.get('/api/whatsapp/avatar', async (req, res) => {
                 }
 
                 return res.json({ url });
+            } else if (forceRefresh) {
+                // Se solicitou refresh e não há foto pública, remove do cache em memória e limpa do banco
+                profilePicsMap.delete(jid);
+                profilePicsMap.delete(canJid);
+                if (supabase) {
+                    supabase.from('whatsapp_chats')
+                        .update({ avatar_url: null, updated_at: new Date().toISOString() })
+                        .eq('tenant_id', TENANT_ID)
+                        .or(`chat_jid.eq.${canJid},chat_jid.eq.${jid}`)
+                        .then(() => {});
+                }
             }
         }
     } catch (e) {
