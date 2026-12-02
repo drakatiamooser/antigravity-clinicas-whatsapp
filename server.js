@@ -7,6 +7,7 @@ if (fs.existsSync(rootEnvPath)) {
 }
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const { 
     default: makeWASocket, 
     DisconnectReason, 
@@ -22,19 +23,30 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 
 const app = express();
+app.use(helmet());
 
-// Lista branca restrita para CORS (Clínica + Vercel + Localhost)
-const allowedOrigins = [
+// Lista branca estrita para CORS (domínios explícitos da clínica + localhost somente em desenvolvimento)
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+const allowedOrigins = new Set([
+    'https://drakatiamooser.vercel.app',
+    'https://drakatiamooser-drakatiamooser-2855.vercel.app',
+    'https://drakatiamooser-git-main-drakatiamooser-2855.vercel.app',
     'https://katiamooser.com.br',
     'https://www.katiamooser.com.br',
     'https://gerenciadorclinica.vercel.app',
-    'http://localhost:3000',
-    'http://localhost:4100'
-];
+    ...extraOrigins,
+    ...(process.env.NODE_ENV !== 'production'
+        ? ['http://localhost:3000', 'http://localhost:4100', 'http://127.0.0.1:3000']
+        : [])
+]);
 
 app.use(cors({
     origin: function (origin, callback) {
-        if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+        if (!origin || allowedOrigins.has(origin)) {
             return callback(null, true);
         }
         return callback(new Error('Origem bloqueada pela política de CORS restrita'));
@@ -42,15 +54,27 @@ app.use(cors({
     credentials: true
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
-// Rate Limiting nativo em memória para proteção contra flood e abusos
+// Rate Limiting nativo em memória com limpeza periódica contra crescimento ilimitado
 const rateLimitWindowMs = 60 * 1000;
 const maxRequestsPerWindow = 60;
+const maxTrackedIps = 5000;
 const ipRequestCounts = new Map();
 
+setInterval(() => {
+    const now = Date.now();
+    for (const [ip, record] of ipRequestCounts.entries()) {
+        if (now > record.resetTime) {
+            ipRequestCounts.delete(ip);
+        }
+    }
+}, rateLimitWindowMs).unref();
+
 function rateLimiter(req, res, next) {
-    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+    const forwarded = req.headers['x-forwarded-for'];
+    const rawIp = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.socket.remoteAddress || 'unknown';
+    const ip = rawIp || 'unknown';
     const now = Date.now();
     const clientRecord = ipRequestCounts.get(ip) || { count: 0, resetTime: now + rateLimitWindowMs };
 
@@ -63,6 +87,12 @@ function rateLimiter(req, res, next) {
             return res.status(429).json({ error: "Muitas requisições. Limite de taxa excedido (Rate Limit)." });
         }
     }
+
+    if (!ipRequestCounts.has(ip) && ipRequestCounts.size >= maxTrackedIps) {
+        const oldestKey = ipRequestCounts.keys().next().value;
+        if (oldestKey !== undefined) ipRequestCounts.delete(oldestKey);
+    }
+
     ipRequestCounts.set(ip, clientRecord);
     next();
 }
