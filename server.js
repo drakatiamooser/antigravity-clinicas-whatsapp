@@ -429,6 +429,41 @@ function recordBestStatus(msgId, statusStr) {
     return best;
 }
 
+const chatOpQueues = new Map();
+function runSerializedForChat(chatJid, task) {
+    const key = chatJid || '__global__';
+    const prev = chatOpQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const cleanup = next.finally(() => {
+        if (chatOpQueues.get(key) === cleanup) {
+            chatOpQueues.delete(key);
+        }
+    });
+    chatOpQueues.set(key, cleanup);
+    return next;
+}
+
+async function computeRealUnreadCount(targetJids) {
+    if (!supabase || !Array.isArray(targetJids) || targetJids.length === 0) return 0;
+    const uniqueJids = Array.from(new Set(targetJids.filter(Boolean)));
+    const { data, error } = await supabase
+        .from('whatsapp_messages')
+        .select('from_me, status, timestamp_ms')
+        .eq('tenant_id', TENANT_ID)
+        .in('chat_jid', uniqueJids)
+        .order('timestamp_ms', { ascending: false })
+        .limit(50);
+
+    if (error || !Array.isArray(data)) return 0;
+
+    let count = 0;
+    for (const row of data) {
+        if (row.from_me === true || row.status === 'READ') break;
+        count += 1;
+    }
+    return count;
+}
+
 class BatchFlusher {
     constructor(sb, tenantId, intervalMs = 1500) {
         this.sb = sb;
@@ -873,81 +908,95 @@ async function processMessage(msg, { isRealtime = false } = {}) {
 
     if (isRealtime && supabase) {
         try {
-            const { data: existingMsg } = await supabase
-                .from('whatsapp_messages')
-                .select('message_id, status')
-                .eq('tenant_id', TENANT_ID)
-                .eq('chat_jid', canonicalJid)
-                .eq('message_id', msgId)
-                .maybeSingle();
-
-            if (existingMsg) {
-                msgRecord.status = fromMe
-                    ? pickHigherStatus(existingMsg.status, messageStatus)
-                    : (existingMsg.status === 'READ' ? 'READ' : messageStatus);
-            }
-
-            await supabase
-                .from('whatsapp_messages')
-                .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
-
-            const { data: existingChat } = await supabase
-                .from('whatsapp_chats')
-                .select('chat_jid, name, push_name, unread_count, last_message_ts, last_message_id, last_message_status')
-                .eq('tenant_id', TENANT_ID)
-                .eq('chat_jid', canonicalJid)
-                .maybeSingle();
-
-            const prevTs = Number(existingChat?.last_message_ts || 0);
-            const isNewest = timestamp >= prevTs;
-            const prevUnread = Number(existingChat?.unread_count || 0);
-            const nextUnread = fromMe ? 0 : (!existingMsg ? prevUnread + 1 : prevUnread);
-
-            const lidCandidate = isLid ? canonicalJid : (rawJid.endsWith('@lid') ? rawJid : null);
-            const nowIso = new Date().toISOString();
-
-            if (existingChat) {
-                const chatPatch = {
-                    unread_count: nextUnread,
-                    updated_at: nowIso
-                };
-                if (lidCandidate) chatPatch.lid_jid = lidCandidate;
-                if (resolvedName && !isInvalidName(resolvedName, phone)) chatPatch.name = resolvedName;
-                if (pushName && !isInvalidName(pushName, phone)) chatPatch.push_name = pushName;
-                if (isNewest) {
-                    chatPatch.last_message_id = msgId;
-                    chatPatch.last_message_text = text;
-                    chatPatch.last_message_from_me = fromMe;
-                    chatPatch.last_message_status = (existingChat.last_message_id === msgId && fromMe)
-                        ? pickHigherStatus(existingChat.last_message_status, msgRecord.status)
-                        : msgRecord.status;
-                    chatPatch.last_message_ts = timestamp;
-                }
-                await supabase
-                    .from('whatsapp_chats')
-                    .update(chatPatch)
+            await runSerializedForChat(canonicalJid, async () => {
+                const { data: existingMsg } = await supabase
+                    .from('whatsapp_messages')
+                    .select('message_id, status')
                     .eq('tenant_id', TENANT_ID)
-                    .eq('chat_jid', canonicalJid);
-            } else {
+                    .eq('chat_jid', canonicalJid)
+                    .eq('message_id', msgId)
+                    .maybeSingle();
+
+                if (existingMsg) {
+                    msgRecord.status = fromMe
+                        ? pickHigherStatus(existingMsg.status, messageStatus)
+                        : (existingMsg.status === 'READ' ? 'READ' : messageStatus);
+                }
+
                 await supabase
+                    .from('whatsapp_messages')
+                    .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
+
+                const lidCandidate = isLid ? canonicalJid : (rawJid.endsWith('@lid') ? rawJid : null);
+                const { data: existingChat } = await supabase
                     .from('whatsapp_chats')
-                    .upsert({
-                        tenant_id: TENANT_ID,
-                        chat_jid: canonicalJid,
-                        lid_jid: lidCandidate,
-                        name: resolvedName,
-                        push_name: pushName,
-                        phone_number: phone,
-                        chat_type: type,
-                        last_message_id: msgId,
-                        last_message_text: text,
-                        last_message_from_me: fromMe,
-                        last_message_status: msgRecord.status,
-                        last_message_ts: timestamp,
+                    .select('chat_jid, lid_jid, name, push_name, unread_count, last_message_ts, last_message_id, last_message_status')
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('chat_jid', canonicalJid)
+                    .maybeSingle();
+
+                if (fromMe) {
+                    // Quando nós respondemos (seja pelo sistema ou pelo aparelho), mensagens recebidas anteriores ficam lidas
+                    await supabase
+                        .from('whatsapp_messages')
+                        .update({ status: 'READ' })
+                        .eq('tenant_id', TENANT_ID)
+                        .in('chat_jid', [canonicalJid, rawJid, existingChat?.lid_jid].filter(Boolean))
+                        .eq('from_me', false)
+                        .neq('status', 'READ');
+                }
+
+                const prevTs = Number(existingChat?.last_message_ts || 0);
+                const isNewest = timestamp >= prevTs;
+                const nextUnread = fromMe
+                    ? 0
+                    : await computeRealUnreadCount([canonicalJid, rawJid, lidCandidate, existingChat?.lid_jid]);
+
+                const nowIso = new Date().toISOString();
+
+                if (existingChat) {
+                    const chatPatch = {
                         unread_count: nextUnread,
                         updated_at: nowIso
-                    }, { onConflict: 'tenant_id,chat_jid' });
-            }
+                    };
+                    if (lidCandidate) chatPatch.lid_jid = lidCandidate;
+                    if (resolvedName && !isInvalidName(resolvedName, phone)) chatPatch.name = resolvedName;
+                    if (pushName && !isInvalidName(pushName, phone)) chatPatch.push_name = pushName;
+                    if (isNewest) {
+                        chatPatch.last_message_id = msgId;
+                        chatPatch.last_message_text = text;
+                        chatPatch.last_message_from_me = fromMe;
+                        chatPatch.last_message_status = (existingChat.last_message_id === msgId && fromMe)
+                            ? pickHigherStatus(existingChat.last_message_status, msgRecord.status)
+                            : msgRecord.status;
+                        chatPatch.last_message_ts = timestamp;
+                    }
+                    await supabase
+                        .from('whatsapp_chats')
+                        .update(chatPatch)
+                        .eq('tenant_id', TENANT_ID)
+                        .eq('chat_jid', canonicalJid);
+                } else {
+                    await supabase
+                        .from('whatsapp_chats')
+                        .upsert({
+                            tenant_id: TENANT_ID,
+                            chat_jid: canonicalJid,
+                            lid_jid: lidCandidate,
+                            name: resolvedName,
+                            push_name: pushName,
+                            phone_number: phone,
+                            chat_type: type,
+                            last_message_id: msgId,
+                            last_message_text: text,
+                            last_message_from_me: fromMe,
+                            last_message_status: msgRecord.status,
+                            last_message_ts: timestamp,
+                            unread_count: nextUnread,
+                            updated_at: nowIso
+                        }, { onConflict: 'tenant_id,chat_jid' });
+                }
+            });
         } catch (rtErr) {
             console.error('[processMessage Realtime] Erro:', rtErr.message);
             batchFlusher.queueMessage(msgRecord);
@@ -1112,6 +1161,10 @@ async function connectToWhatsApp() {
             }
 
             if (connection === 'close') {
+                if (isShuttingDown) {
+                    console.log('[WhatsApp] Conexão encerrada durante desligamento gracioso.');
+                    return;
+                }
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -1324,15 +1377,56 @@ async function connectToWhatsApp() {
                 if (!u?.id || u.id === 'status@broadcast' || typeof u.unreadCount !== 'number') continue;
                 const rawJid = u.id.replace(/:.*@/, '@');
                 const canJid = (await resolveCanonicalJidAsync(rawJid)) || rawJid;
-                const nextUnread = Math.max(0, Number(u.unreadCount));
-                await supabase
-                    .from('whatsapp_chats')
-                    .update({
-                        unread_count: nextUnread,
-                        updated_at: new Date().toISOString()
-                    })
-                    .eq('tenant_id', TENANT_ID)
-                    .or(`chat_jid.eq.${canJid},lid_jid.eq.${rawJid},chat_jid.eq.${rawJid}`);
+                const incomingUnread = Math.max(0, Number(u.unreadCount));
+
+                await runSerializedForChat(canJid, async () => {
+                    const { data: chatRow } = await supabase
+                        .from('whatsapp_chats')
+                        .select('chat_jid, lid_jid, unread_count, last_message_from_me')
+                        .eq('tenant_id', TENANT_ID)
+                        .or(`chat_jid.eq.${canJid},lid_jid.eq.${rawJid},chat_jid.eq.${rawJid}`)
+                        .maybeSingle();
+
+                    if (!chatRow) return;
+                    const jids = [chatRow.chat_jid, chatRow.lid_jid, canJid, rawJid].filter(Boolean);
+
+                    if (incomingUnread === 0) {
+                        // O celular/WhatsApp oficial marcou a conversa como lida
+                        await supabase
+                            .from('whatsapp_messages')
+                            .update({ status: 'READ' })
+                            .eq('tenant_id', TENANT_ID)
+                            .in('chat_jid', jids)
+                            .eq('from_me', false)
+                            .neq('status', 'READ');
+
+                        const patch = {
+                            unread_count: 0,
+                            updated_at: new Date().toISOString()
+                        };
+                        if (chatRow.last_message_from_me === false) {
+                            patch.last_message_status = 'READ';
+                        }
+                        await supabase
+                            .from('whatsapp_chats')
+                            .update(patch)
+                            .eq('tenant_id', TENANT_ID)
+                            .eq('chat_jid', chatRow.chat_jid);
+                    } else {
+                        // Nunca confiar em delta do event-buffer do Baileys: sempre recalcula pela tabela real de mensagens
+                        const exactUnread = await computeRealUnreadCount(jids);
+                        if (exactUnread !== Number(chatRow.unread_count || 0)) {
+                            await supabase
+                                .from('whatsapp_chats')
+                                .update({
+                                    unread_count: exactUnread,
+                                    updated_at: new Date().toISOString()
+                                })
+                                .eq('tenant_id', TENANT_ID)
+                                .eq('chat_jid', chatRow.chat_jid);
+                        }
+                    }
+                });
             } catch (e) {
                 console.error('[chats.update] Erro ao sincronizar unread_count:', e.message);
             }
@@ -1685,15 +1779,9 @@ app.post('/api/whatsapp/fetch-older-history', async (req, res) => {
     }
 });
 
-// Marcar Conversa e Mensagens como Lidas (Comunicação com o WhatsApp Oficial)
-app.post('/api/whatsapp/mark-read', async (req, res) => {
-    try {
-        const chatJid = sanitizeJid(req.body?.chatJid);
-        if (!chatJid) {
-            return res.status(400).json({ error: 'chatJid válido é obrigatório.' });
-        }
-
-        const canonicalJid = (await resolveCanonicalJidAsync(chatJid)) || chatJid;
+async function markChatReadInDbAndWa(chatJid) {
+    const canonicalJid = (await resolveCanonicalJidAsync(chatJid)) || chatJid;
+    return runSerializedForChat(canonicalJid, async () => {
         let knownLid = chatJid.endsWith('@lid') ? chatJid : null;
         if (supabase && !knownLid) {
             const { data: chatMeta } = await supabase
@@ -1705,12 +1793,10 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
             if (chatMeta?.lid_jid) knownLid = chatMeta.lid_jid;
         }
 
-        const chatFilter = knownLid && knownLid !== canonicalJid && knownLid !== chatJid
-            ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid},chat_jid.eq.${knownLid}`
-            : (canonicalJid !== chatJid ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}` : `chat_jid.eq.${canonicalJid}`);
+        const uniqueJids = Array.from(new Set([canonicalJid, chatJid, knownLid].filter(Boolean)));
+        const chatFilter = uniqueJids.map((j) => `chat_jid.eq.${j}`).join(',');
 
         if (supabase) {
-            // 1. Zera contador no Supabase (whatsapp_chats) e só marca last_message_status como READ se a última msg for recebida
             await supabase
                 .from('whatsapp_chats')
                 .update({
@@ -1731,9 +1817,8 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                 .or(chatFilter);
         }
 
-        // Zera no batchFlusher em memória se houver
         if (batchFlusher?.chatsMap) {
-            for (const keyJid of [canonicalJid, chatJid, knownLid].filter(Boolean)) {
+            for (const keyJid of uniqueJids) {
                 if (batchFlusher.chatsMap.has(keyJid)) {
                     const c = batchFlusher.chatsMap.get(keyJid);
                     c.unread_count = 0;
@@ -1748,7 +1833,6 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
         let receiptsSent = 0;
         let readReceiptsPrivacy = 'unknown';
 
-        // 2. Se o WhatsApp estiver conectado, envia confirmação de leitura oficial (Baileys) ANTES de marcar status='READ' no banco
         if (sock && connectionStatus === 'connected') {
             try {
                 if (typeof sock.fetchPrivacySettings === 'function') {
@@ -1757,15 +1841,11 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                 }
             } catch {}
 
-            const msgFilter = canonicalJid !== chatJid
-                ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}${knownLid && knownLid !== canonicalJid && knownLid !== chatJid ? `,chat_jid.eq.${knownLid}` : ''}`
-                : `chat_jid.eq.${canonicalJid}${knownLid && knownLid !== canonicalJid ? `,chat_jid.eq.${knownLid}` : ''}`;
-
             const { data: unreadMsgs } = supabase ? await supabase
                 .from('whatsapp_messages')
                 .select('message_id, from_me, raw_key, timestamp_ms, status')
                 .eq('tenant_id', TENANT_ID)
-                .or(msgFilter)
+                .in('chat_jid', uniqueJids)
                 .eq('from_me', false)
                 .neq('status', 'READ')
                 .order('timestamp_ms', { ascending: false })
@@ -1785,7 +1865,6 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                     return keyObj;
                 });
 
-                // A) Envia recibo de leitura para os remetentes (double blue tick)
                 let readDeliveredOk = false;
                 if (typeof sock.readMessages === 'function') {
                     try {
@@ -1798,7 +1877,6 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                     }
                 }
 
-                // B) Modifica estado do chat para lido no WhatsApp (sincroniza com celular e WhatsApp Web)
                 if (typeof sock.chatModify === 'function') {
                     const lastMsgs = unreadMsgs.map(m => ({
                         key: m.raw_key || { remoteJid: canonicalJid, fromMe: false, id: m.message_id },
@@ -1815,7 +1893,6 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                     }
                 }
 
-                // C) Só marca 'READ' no banco depois que sock.readMessages foi executado com sucesso
                 if (readDeliveredOk && supabase) {
                     const msgIds = unreadMsgs.map(m => m.message_id);
                     await supabase
@@ -1828,13 +1905,26 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
             }
         }
 
-        return res.json({
+        return {
             success: true,
             chatJid: canonicalJid,
             unreadCount: 0,
             receiptsSent,
             readReceiptsPrivacy
-        });
+        };
+    });
+}
+
+// Marcar Conversa e Mensagens como Lidas (Comunicação com o WhatsApp Oficial)
+app.post('/api/whatsapp/mark-read', async (req, res) => {
+    try {
+        const chatJid = sanitizeJid(req.body?.chatJid);
+        if (!chatJid) {
+            return res.status(400).json({ error: 'chatJid válido é obrigatório.' });
+        }
+
+        const result = await markChatReadInDbAndWa(chatJid);
+        return res.json(result);
     } catch (e) {
         console.error('Erro em mark-read:', e);
         res.status(500).json({ error: e.message });
@@ -1906,51 +1996,59 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
         };
 
         // Persistência IMEDIATA para evitar race condition com ACKs DELIVERY_ACK que chegam em < 200ms
+        // Serializada por chat para evitar corrida de unread_count com processMessage/chats.update
         if (supabase) {
-            try {
-                await supabase
-                    .from('whatsapp_messages')
-                    .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
-
-                const { data: existingChat } = await supabase
-                    .from('whatsapp_chats')
-                    .select('chat_jid')
-                    .eq('tenant_id', TENANT_ID)
-                    .eq('chat_jid', canJid)
-                    .maybeSingle();
-
-                const chatMeta = {
-                    last_message_id: msgId,
-                    last_message_text: textContent,
-                    last_message_from_me: true,
-                    last_message_status: initialStatus,
-                    last_message_ts: timestamp,
-                    unread_count: 0,
-                    updated_at: new Date().toISOString()
-                };
-
-                if (existingChat) {
+            await runSerializedForChat(canJid, async () => {
+                try {
                     await supabase
+                        .from('whatsapp_messages')
+                        .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
+
+                    const { data: existingChat } = await supabase
                         .from('whatsapp_chats')
-                        .update(chatMeta)
+                        .select('chat_jid')
                         .eq('tenant_id', TENANT_ID)
-                        .eq('chat_jid', canJid);
-                } else {
-                    const isLid = canJid.endsWith('@lid');
-                    await supabase
-                        .from('whatsapp_chats')
-                        .upsert({
-                            tenant_id: TENANT_ID,
-                            chat_jid: canJid,
-                            phone_number: isLid ? null : canJid.split('@')[0],
-                            chat_type: getChatType(canJid),
-                            ...chatMeta
-                        }, { onConflict: 'tenant_id,chat_jid' });
+                        .eq('chat_jid', canJid)
+                        .maybeSingle();
+
+                    const chatMeta = {
+                        last_message_id: msgId,
+                        last_message_text: textContent,
+                        last_message_from_me: true,
+                        last_message_status: initialStatus,
+                        last_message_ts: timestamp,
+                        unread_count: 0,
+                        updated_at: new Date().toISOString()
+                    };
+
+                    if (existingChat) {
+                        await supabase
+                            .from('whatsapp_chats')
+                            .update(chatMeta)
+                            .eq('tenant_id', TENANT_ID)
+                            .eq('chat_jid', canJid);
+                    } else {
+                        const isLid = canJid.endsWith('@lid');
+                        await supabase
+                            .from('whatsapp_chats')
+                            .upsert({
+                                tenant_id: TENANT_ID,
+                                chat_jid: canJid,
+                                phone_number: isLid ? null : canJid.split('@')[0],
+                                chat_type: getChatType(canJid),
+                                ...chatMeta
+                            }, { onConflict: 'tenant_id,chat_jid' });
+                    }
+                } catch (dbErr) {
+                    console.error('[send-message] Erro persistência imediata:', dbErr.message);
+                    batchFlusher.queueMessage(msgRecord);
                 }
-            } catch (dbErr) {
-                console.error('[send-message] Erro persistência imediata:', dbErr.message);
-                batchFlusher.queueMessage(msgRecord);
-            }
+            });
+
+            // Sincroniza leitura das mensagens anteriores no Meta/Baileys para não acumular unreadCount stale
+            void markChatReadInDbAndWa(canJid).catch((err) => {
+                console.error('[send-message markRead]:', err.message);
+            });
         } else {
             batchFlusher.queueMessage(msgRecord);
         }
@@ -2273,7 +2371,64 @@ app.post('/api/whatsapp/connect', async (req, res) => {
     }
 });
 
+let isShuttingDown = false;
+
 const PORT = process.env.PORT || 7860;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`WhatsApp Server com Persistência Supabase rodando na porta ${PORT}`);
+});
+
+async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[Shutdown] Sinal ${signal} recebido. Encerrando conexões com segurança...`);
+
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    if (batchFlusher?.timer) {
+        clearInterval(batchFlusher.timer);
+        batchFlusher.timer = null;
+    }
+
+    const forceExitTimer = setTimeout(() => {
+        console.warn('[Shutdown] Timeout ao encerrar; forçando saída.');
+        process.exit(0);
+    }, 5000);
+    if (typeof forceExitTimer.unref === 'function') {
+        forceExitTimer.unref();
+    }
+
+    try {
+        if (batchFlusher && typeof batchFlusher.flush === 'function') {
+            await batchFlusher.flush();
+        }
+    } catch (err) {
+        console.error('[Shutdown] Erro ao descarregar BatchFlusher:', err.message);
+    }
+
+    if (sock) {
+        try {
+            sock.ev.removeAllListeners('connection.update');
+            sock.end(undefined);
+        } catch (err) {
+            console.warn('[Shutdown] Aviso ao fechar socket Baileys:', err.message);
+        }
+        sock = null;
+    }
+
+    server.close(() => {
+        console.log('[Shutdown] Servidor HTTP encerrado.');
+        process.exit(0);
+    });
+}
+
+process.on('SIGTERM', () => {
+    void gracefulShutdown('SIGTERM');
+});
+
+process.on('SIGINT', () => {
+    void gracefulShutdown('SIGINT');
 });
