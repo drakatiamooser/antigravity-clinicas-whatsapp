@@ -1694,6 +1694,20 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
         }
 
         const canonicalJid = (await resolveCanonicalJidAsync(chatJid)) || chatJid;
+        let knownLid = chatJid.endsWith('@lid') ? chatJid : null;
+        if (supabase && !knownLid) {
+            const { data: chatMeta } = await supabase
+                .from('whatsapp_chats')
+                .select('lid_jid')
+                .eq('tenant_id', TENANT_ID)
+                .eq('chat_jid', canonicalJid)
+                .maybeSingle();
+            if (chatMeta?.lid_jid) knownLid = chatMeta.lid_jid;
+        }
+
+        const chatFilter = knownLid && knownLid !== canonicalJid && knownLid !== chatJid
+            ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid},chat_jid.eq.${knownLid}`
+            : (canonicalJid !== chatJid ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}` : `chat_jid.eq.${canonicalJid}`);
 
         if (supabase) {
             // 1. Zera contador no Supabase (whatsapp_chats) e só marca last_message_status como READ se a última msg for recebida
@@ -1704,7 +1718,7 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                     updated_at: new Date().toISOString()
                 })
                 .eq('tenant_id', TENANT_ID)
-                .or(`chat_jid.eq.${canonicalJid},lid_jid.eq.${chatJid},chat_jid.eq.${chatJid}`);
+                .or(chatFilter);
 
             await supabase
                 .from('whatsapp_chats')
@@ -1714,12 +1728,12 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                 })
                 .eq('tenant_id', TENANT_ID)
                 .eq('last_message_from_me', false)
-                .or(`chat_jid.eq.${canonicalJid},lid_jid.eq.${chatJid},chat_jid.eq.${chatJid}`);
+                .or(chatFilter);
         }
 
         // Zera no batchFlusher em memória se houver
         if (batchFlusher?.chatsMap) {
-            for (const keyJid of [canonicalJid, chatJid]) {
+            for (const keyJid of [canonicalJid, chatJid, knownLid].filter(Boolean)) {
                 if (batchFlusher.chatsMap.has(keyJid)) {
                     const c = batchFlusher.chatsMap.get(keyJid);
                     c.unread_count = 0;
@@ -1731,13 +1745,27 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
             }
         }
 
-        // 2. Se o WhatsApp estiver conectado, envia confirmação de leitura oficial (Baileys)
+        let receiptsSent = 0;
+        let readReceiptsPrivacy = 'unknown';
+
+        // 2. Se o WhatsApp estiver conectado, envia confirmação de leitura oficial (Baileys) ANTES de marcar status='READ' no banco
         if (sock && connectionStatus === 'connected') {
+            try {
+                if (typeof sock.fetchPrivacySettings === 'function') {
+                    const priv = await sock.fetchPrivacySettings();
+                    if (priv?.readreceipts) readReceiptsPrivacy = priv.readreceipts;
+                }
+            } catch {}
+
+            const msgFilter = canonicalJid !== chatJid
+                ? `chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}${knownLid && knownLid !== canonicalJid && knownLid !== chatJid ? `,chat_jid.eq.${knownLid}` : ''}`
+                : `chat_jid.eq.${canonicalJid}${knownLid && knownLid !== canonicalJid ? `,chat_jid.eq.${knownLid}` : ''}`;
+
             const { data: unreadMsgs } = supabase ? await supabase
                 .from('whatsapp_messages')
                 .select('message_id, from_me, raw_key, timestamp_ms, status')
                 .eq('tenant_id', TENANT_ID)
-                .or(`chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}`)
+                .or(msgFilter)
                 .eq('from_me', false)
                 .neq('status', 'READ')
                 .order('timestamp_ms', { ascending: false })
@@ -1746,18 +1774,25 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
             if (unreadMsgs && unreadMsgs.length > 0) {
                 const keysToRead = unreadMsgs.map(m => {
                     const rk = m.raw_key || {};
-                    return {
-                        remoteJid: rk.remoteJid || chatJid,
+                    const keyObj = {
+                        remoteJid: rk.remoteJid || canonicalJid,
                         fromMe: false,
-                        id: rk.id || m.message_id,
-                        ...(rk.participant ? { participant: rk.participant } : {})
+                        id: rk.id || m.message_id
                     };
+                    if (rk.participant && String(rk.participant).trim() !== '') {
+                        keyObj.participant = rk.participant;
+                    }
+                    return keyObj;
                 });
 
-                // A) Envia recibo de leitura para os remetentes
+                // A) Envia recibo de leitura para os remetentes (double blue tick)
+                let readDeliveredOk = false;
                 if (typeof sock.readMessages === 'function') {
                     try {
                         await sock.readMessages(keysToRead);
+                        readDeliveredOk = true;
+                        receiptsSent = keysToRead.length;
+                        console.log(`[mark-read] Enviados ${receiptsSent} recibo(s) (${readReceiptsPrivacy}) para ${canonicalJid}`);
                     } catch (readErr) {
                         console.error('[mark-read] Erro ao chamar sock.readMessages:', readErr.message);
                     }
@@ -1765,26 +1800,24 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
 
                 // B) Modifica estado do chat para lido no WhatsApp (sincroniza com celular e WhatsApp Web)
                 if (typeof sock.chatModify === 'function') {
+                    const lastMsgs = unreadMsgs.map(m => ({
+                        key: m.raw_key || { remoteJid: canonicalJid, fromMe: false, id: m.message_id },
+                        messageTimestamp: Math.floor(Number(m.timestamp_ms || Date.now()) / 1000)
+                    }));
                     try {
-                        await sock.chatModify({
-                            markRead: true,
-                            lastMessages: unreadMsgs.map(m => ({
-                                key: m.raw_key || { remoteJid: chatJid, fromMe: false, id: m.message_id },
-                                messageTimestamp: Math.floor(Number(m.timestamp_ms || Date.now()) / 1000)
-                            }))
-                        }, chatJid);
+                        await sock.chatModify({ markRead: true, lastMessages: lastMsgs }, unreadMsgs[0]?.raw_key?.remoteJid || canonicalJid);
                     } catch {
                         try {
-                            await sock.chatModify({ markRead: true }, chatJid);
+                            await sock.chatModify({ markRead: true, lastMessages: lastMsgs }, canonicalJid);
                         } catch (cmErr) {
                             console.error('[mark-read] Erro em sock.chatModify:', cmErr.message);
                         }
                     }
                 }
 
-                // Atualiza status local para 'READ' APENAS nas mensagens recebidas (from_me = false)
-                const msgIds = unreadMsgs.map(m => m.message_id);
-                if (supabase && msgIds.length > 0) {
+                // C) Só marca 'READ' no banco depois que sock.readMessages foi executado com sucesso
+                if (readDeliveredOk && supabase) {
+                    const msgIds = unreadMsgs.map(m => m.message_id);
                     await supabase
                         .from('whatsapp_messages')
                         .update({ status: 'READ' })
@@ -1792,16 +1825,16 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                         .eq('from_me', false)
                         .in('message_id', msgIds);
                 }
-            } else if (typeof sock.chatModify === 'function') {
-                try {
-                    await sock.chatModify({ markRead: true }, chatJid);
-                } catch (e) {
-                    console.error('[mark-read] Erro fallback chatModify:', e.message);
-                }
             }
         }
 
-        return res.json({ success: true, chatJid: canonicalJid, unreadCount: 0 });
+        return res.json({
+            success: true,
+            chatJid: canonicalJid,
+            unreadCount: 0,
+            receiptsSent,
+            readReceiptsPrivacy
+        });
     } catch (e) {
         console.error('Erro em mark-read:', e);
         res.status(500).json({ error: e.message });
