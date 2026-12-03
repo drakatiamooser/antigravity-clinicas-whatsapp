@@ -1208,12 +1208,60 @@ app.get('/api/whatsapp/chats', async (req, res) => {
     res.json([]);
 });
 
+const VALID_JID_RE = /^[a-zA-Z0-9._:-]{2,100}@[a-zA-Z0-9.-]{2,40}$/;
+
+function sanitizeJid(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return VALID_JID_RE.test(trimmed) ? trimmed : null;
+}
+
+function isSafePublicHttpsUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return false;
+    try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== 'https:') return false;
+        const host = parsed.hostname.toLowerCase();
+        if (
+            !host ||
+            host === 'localhost' ||
+            host.endsWith('.localhost') ||
+            host.endsWith('.local') ||
+            host.endsWith('.internal') ||
+            host === '0.0.0.0' ||
+            host === '::1' ||
+            host.startsWith('127.') ||
+            host.startsWith('10.') ||
+            host.startsWith('169.254.') ||
+            host.startsWith('192.168.') ||
+            /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+            /^(fc|fd|fe80):/i.test(host)
+        ) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function extractWhatsappMediaObjectPath(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const m = rawUrl.trim().match(/^https?:\/\/[^/]+\.supabase\.co\/storage\/v1\/object\/(?:public|authenticated|sign)\/whatsapp-media\/(.+?)(?:\?.*)?$/i);
+    if (!m || !m[1]) return null;
+    try {
+        return decodeURIComponent(m[1]).replace(/^\/+/, '');
+    } catch {
+        return m[1].replace(/^\/+/, '');
+    }
+}
+
 // Busca sob demanda no aparelho celular (fetchMessageHistory)
 app.post('/api/whatsapp/fetch-older-history', async (req, res) => {
     try {
-        const { chatJid } = req.body;
+        const chatJid = sanitizeJid(req.body?.chatJid);
         if (!chatJid) {
-            return res.status(400).json({ error: 'chatJid é obrigatório.' });
+            return res.status(400).json({ error: 'chatJid válido é obrigatório.' });
         }
 
         if (!sock || connectionStatus !== 'connected') {
@@ -1260,9 +1308,9 @@ app.post('/api/whatsapp/fetch-older-history', async (req, res) => {
 // Marcar Conversa e Mensagens como Lidas (Comunicação com o WhatsApp Oficial)
 app.post('/api/whatsapp/mark-read', async (req, res) => {
     try {
-        const { chatJid } = req.body;
+        const chatJid = sanitizeJid(req.body?.chatJid);
         if (!chatJid) {
-            return res.status(400).json({ error: 'chatJid é obrigatório.' });
+            return res.status(400).json({ error: 'chatJid válido é obrigatório.' });
         }
 
         const canonicalJid = await resolveCanonicalJidAsync(chatJid);
@@ -1365,22 +1413,30 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
 // Envio de Mensagens
 app.post('/api/whatsapp/send-message', async (req, res) => {
     try {
-        const { to, message, documentUrl, documentName } = req.body;
-        if (!to || (!message && !documentUrl)) {
+        const { to, message, documentUrl, documentName } = req.body || {};
+        if (typeof to !== 'string' || !to.trim() || (!message && !documentUrl)) {
             return res.status(400).json({ error: 'Destinatário e mensagem/documento são obrigatórios.' });
+        }
+
+        if (documentUrl && !isSafePublicHttpsUrl(documentUrl)) {
+            return res.status(400).json({ error: 'URL de documento inválida ou não permitida (apenas HTTPS público).' });
         }
 
         if (!sock || connectionStatus !== 'connected') {
             return res.status(503).json({ error: 'WhatsApp não está conectado.' });
         }
 
-        let cleanNumber = to.replace(/\D/g, '');
-        let jid = to;
-        if (!to.includes('@')) {
+        const trimmedTo = to.trim();
+        let cleanNumber = trimmedTo.replace(/\D/g, '');
+        let jid = trimmedTo;
+        if (!trimmedTo.includes('@')) {
             if (!cleanNumber.startsWith('55') && cleanNumber.length <= 11) {
                 cleanNumber = '55' + cleanNumber;
             }
             jid = cleanNumber + '@s.whatsapp.net';
+        }
+        if (!sanitizeJid(jid)) {
+            return res.status(400).json({ error: 'Destinatário WhatsApp inválido.' });
         }
 
         let sentMsg;
@@ -1433,9 +1489,14 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
     }
 });
 
-// Fallback de download direto de mídia
+// Fallback de download direto de mídia (lê bucket privado via service_role sem redirect público)
 app.get('/api/whatsapp/media/:chatId/:msgId', async (req, res) => {
-    const { chatId, msgId } = req.params;
+    const chatId = sanitizeJid(req.params.chatId) || String(req.params.chatId || '').trim();
+    const msgId = String(req.params.msgId || '').trim();
+    if (!chatId || !msgId || !/^[a-zA-Z0-9_.-]{1,120}$/.test(msgId)) {
+        return res.status(400).json({ error: 'Parâmetros chatId e msgId inválidos.' });
+    }
+
     try {
         const { data: msg } = await supabase
             .from('whatsapp_messages')
@@ -1445,7 +1506,26 @@ app.get('/api/whatsapp/media/:chatId/:msgId', async (req, res) => {
             .maybeSingle();
 
         if (msg?.media_url) {
-            return res.redirect(msg.media_url);
+            const storagePath = extractWhatsappMediaObjectPath(msg.media_url);
+            if (storagePath && storagePath.startsWith(`${TENANT_ID}/`) && !storagePath.includes('..')) {
+                const { data: fileBlob, error: dlErr } = await supabase.storage
+                    .from('whatsapp-media')
+                    .download(storagePath);
+
+                if (!dlErr && fileBlob) {
+                    const arrayBuf = await fileBlob.arrayBuffer();
+                    const rawMime = msg.media_mime || fileBlob.type || 'application/octet-stream';
+                    const isActive = /svg|html|xml/i.test(rawMime) || /\.(svg|html?|xml)$/i.test(storagePath);
+                    res.set('Content-Type', isActive ? 'application/octet-stream' : rawMime);
+                    res.set('X-Content-Type-Options', 'nosniff');
+                    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+                    res.set('Cache-Control', 'private, max-age=3600');
+                    if (isActive) {
+                        res.set('Content-Disposition', 'attachment');
+                    }
+                    return res.send(Buffer.from(arrayBuf));
+                }
+            }
         }
 
         if (!msg || !msg.raw_message) {
@@ -1459,12 +1539,19 @@ app.get('/api/whatsapp/media/:chatId/:msgId', async (req, res) => {
             { logger: pino({ level: 'silent' }) }
         );
 
-        res.set('Content-Type', msg.media_mime || 'application/octet-stream');
-        res.set('Cache-Control', 'public, max-age=31536000');
+        const rawMime = msg.media_mime || 'application/octet-stream';
+        const isActive = /svg|html|xml/i.test(rawMime);
+        res.set('Content-Type', isActive ? 'application/octet-stream' : rawMime);
+        res.set('X-Content-Type-Options', 'nosniff');
+        res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+        res.set('Cache-Control', 'private, max-age=3600');
+        if (isActive) {
+            res.set('Content-Disposition', 'attachment');
+        }
         res.send(buffer);
     } catch (e) {
         console.error('Erro ao baixar mídia:', e);
-        res.status(500).json({ error: 'Falha ao baixar mídia: ' + e.message });
+        res.status(500).json({ error: 'Falha ao baixar mídia.' });
     }
 });
 
@@ -1499,8 +1586,8 @@ app.post('/api/whatsapp/pair-code', async (req, res) => {
 
 // Metadados de Grupo
 app.get('/api/whatsapp/group-metadata', async (req, res) => {
-    const jid = req.query.jid;
-    if (!jid) return res.status(400).json({ error: 'JID obrigatório' });
+    const jid = sanitizeJid(req.query.jid);
+    if (!jid) return res.status(400).json({ error: 'JID válido obrigatório' });
 
     try {
         if (groupsMetadataMap.has(jid)) {
@@ -1537,7 +1624,7 @@ app.get('/api/whatsapp/group-metadata', async (req, res) => {
 
 // Endpoint de Avatar do WhatsApp (Foto do contato ou grupo)
 app.get('/api/whatsapp/avatar', async (req, res) => {
-    const jid = req.query.jid;
+    const jid = sanitizeJid(req.query.jid);
     const forceRefresh = req.query.refresh === 'true';
     if (!jid) return res.status(400).json({ url: null });
 
@@ -1595,8 +1682,8 @@ app.get('/api/whatsapp/avatar', async (req, res) => {
 
 // Informações de Contato
 app.get('/api/whatsapp/contact-info', async (req, res) => {
-    const jid = req.query.jid;
-    if (!jid) return res.status(400).json({ error: 'JID obrigatório' });
+    const jid = sanitizeJid(req.query.jid);
+    if (!jid) return res.status(400).json({ error: 'JID válido obrigatório' });
 
     let status = null;
     let businessProfile = null;
