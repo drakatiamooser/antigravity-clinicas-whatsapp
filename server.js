@@ -342,7 +342,93 @@ async function useSupabaseAuthState(sb, tenantId) {
     };
 }
 
-// === 2. WRITE-BEHIND BATCHER (Substitui fs.writeFileSync e o freeze do Node.js) ===
+// === 2. CONTROLE MONOTÔNICO DE STATUS & WRITE-BEHIND BATCHER ===
+const STATUS_RANK = {
+    ERROR: 0,
+    PENDING: 1,
+    RECEIVED: 1,
+    SENT: 2,
+    DELIVERED: 3,
+    READ: 4,
+    PLAYED: 5
+};
+
+const MAX_BEST_STATUS_CACHE = 3000;
+const bestStatusCache = new Map();
+
+function toEpochSeconds(ts) {
+    if (ts === null || ts === undefined) return 0;
+    if (typeof ts === 'number') return Number.isFinite(ts) && ts > 0 ? ts : 0;
+    if (typeof ts === 'string') {
+        const n = Number(ts);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+    if (typeof ts === 'object') {
+        if (typeof ts.toNumber === 'function') {
+            const n = ts.toNumber();
+            return Number.isFinite(n) && n > 0 ? n : 0;
+        }
+        const low = Number(ts.low ?? 0);
+        const high = Number(ts.high ?? 0);
+        const combined = high * 4294967296 + (low >>> 0);
+        return Number.isFinite(combined) && combined > 0 ? combined : 0;
+    }
+    return 0;
+}
+
+function normalizeWaStatus(rawStatus) {
+    if (rawStatus === null || rawStatus === undefined) return null;
+    if (typeof rawStatus === 'number') {
+        if (rawStatus === 0) return 'ERROR';
+        if (rawStatus === 1) return 'PENDING';
+        if (rawStatus === 2) return 'SENT';
+        if (rawStatus === 3) return 'DELIVERED';
+        if (rawStatus === 4) return 'READ';
+        if (rawStatus === 5) return 'PLAYED';
+        return null;
+    }
+    const upper = String(rawStatus).trim().toUpperCase();
+    if (upper === 'SERVER_ACK' || upper === 'SENT') return 'SENT';
+    if (upper === 'DELIVERY_ACK' || upper === 'DELIVERED') return 'DELIVERED';
+    if (upper === 'READ' || upper === 'READ_SELF') return 'READ';
+    if (upper === 'PLAYED') return 'PLAYED';
+    if (upper === 'PENDING') return 'PENDING';
+    if (upper === 'ERROR') return 'ERROR';
+    if (upper === 'RECEIVED') return 'RECEIVED';
+    return null;
+}
+
+function pickHigherStatus(currentStatus, candidateStatus) {
+    const cur = normalizeWaStatus(currentStatus);
+    const next = normalizeWaStatus(candidateStatus);
+    if (!cur) return next || 'SENT';
+    if (!next) return cur;
+    return (STATUS_RANK[next] ?? 0) > (STATUS_RANK[cur] ?? 0) ? next : cur;
+}
+
+function allowedPreviousStatuses(nextStatus) {
+    const norm = normalizeWaStatus(nextStatus);
+    if (norm === 'SENT') return ['PENDING'];
+    if (norm === 'DELIVERED') return ['PENDING', 'SENT'];
+    if (norm === 'READ') return ['PENDING', 'SENT', 'DELIVERED'];
+    if (norm === 'PLAYED') return ['PENDING', 'SENT', 'DELIVERED', 'READ'];
+    return [];
+}
+
+function recordBestStatus(msgId, statusStr) {
+    if (!msgId || !statusStr) return null;
+    const prev = bestStatusCache.get(msgId);
+    const best = pickHigherStatus(prev, statusStr);
+    if (bestStatusCache.has(msgId)) {
+        bestStatusCache.delete(msgId);
+    } else if (bestStatusCache.size >= MAX_BEST_STATUS_CACHE) {
+        const oldestKey = bestStatusCache.keys().next().value;
+        if (oldestKey) bestStatusCache.delete(oldestKey);
+    }
+    bestStatusCache.set(msgId, best);
+    return best;
+}
+
 class BatchFlusher {
     constructor(sb, tenantId, intervalMs = 1500) {
         this.sb = sb;
@@ -358,7 +444,23 @@ class BatchFlusher {
     queueMessage(msg) {
         if (!msg || !msg.chat_jid || !msg.message_id) return;
         const key = `${msg.chat_jid}:${msg.message_id}`;
-        this.messagesMap.set(key, msg);
+        const prev = this.messagesMap.get(key);
+        if (prev) {
+            const mergedStatus = msg.from_me
+                ? pickHigherStatus(prev.status, pickHigherStatus(bestStatusCache.get(msg.message_id), msg.status))
+                : (prev.status === 'READ' ? 'READ' : (msg.status || prev.status));
+            this.messagesMap.set(key, {
+                ...prev,
+                ...msg,
+                status: mergedStatus,
+                media_url: msg.media_url || prev.media_url || null,
+                media_mime: msg.media_mime || prev.media_mime || null,
+                media_filename: msg.media_filename || prev.media_filename || null
+            });
+        } else {
+            const cachedStatus = msg.from_me ? pickHigherStatus(msg.status, bestStatusCache.get(msg.message_id)) : msg.status;
+            this.messagesMap.set(key, { ...msg, status: cachedStatus });
+        }
         if (this.messagesMap.size >= 500) {
             this.flush();
         }
@@ -381,23 +483,35 @@ class BatchFlusher {
             finalName = finalPushName;
         }
 
-        // CRÍTICO: Nunca sobrescrever nem retroceder um timestamp real com timestamp de sincronização
-        let finalTs = prev.last_message_ts ? Number(prev.last_message_ts) : 0;
-        if (chat.last_message_ts) {
-            const incomingTs = Number(chat.last_message_ts);
-            if (!finalTs || incomingTs > finalTs) {
-                finalTs = incomingTs;
-            }
-        }
+        // CRÍTICO: Nunca sobrescrever nem retroceder a última mensagem real com dados mais antigos
+        const prevTs = prev.last_message_ts ? Number(prev.last_message_ts) : 0;
+        const incomingTs = chat.last_message_ts ? Number(chat.last_message_ts) : 0;
+        const shouldUseIncomingLast = incomingTs > 0 && incomingTs >= prevTs;
+        const finalTs = shouldUseIncomingLast ? incomingTs : (prevTs || chat.last_message_ts || Date.now());
 
-        this.chatsMap.set(chat.chat_jid, { 
-            ...prev, 
-            ...chat, 
+        const mergedChat = {
+            ...prev,
+            ...chat,
             name: finalName,
             push_name: finalPushName,
             phone_number: finalPhone,
-            last_message_ts: finalTs || chat.last_message_ts || Date.now()
-        });
+            last_message_ts: finalTs
+        };
+
+        if (!shouldUseIncomingLast && prevTs > 0) {
+            mergedChat.last_message_id = prev.last_message_id;
+            mergedChat.last_message_text = prev.last_message_text;
+            mergedChat.last_message_from_me = prev.last_message_from_me;
+            mergedChat.last_message_status = prev.last_message_status;
+        } else if (shouldUseIncomingLast && incomingTs === prevTs && prev.last_message_id === chat.last_message_id && chat.last_message_from_me) {
+            mergedChat.last_message_status = pickHigherStatus(prev.last_message_status, chat.last_message_status);
+        }
+
+        if (chat.unread_count === undefined && prev.unread_count !== undefined) {
+            mergedChat.unread_count = prev.unread_count;
+        }
+
+        this.chatsMap.set(chat.chat_jid, mergedChat);
     }
 
     queueLidMapping(lid, pn, phone) {
@@ -518,6 +632,30 @@ async function resolveCanonicalJidAsync(keyOrJid, alt = null) {
                     return fullPn;
                 }
             } catch (e) {}
+        }
+        if (supabase) {
+            try {
+                const { data: mapRow } = await supabase
+                    .from('whatsapp_lid_mappings')
+                    .select('pn_jid')
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('lid_jid', jid)
+                    .maybeSingle();
+                if (mapRow?.pn_jid) {
+                    registerLidMapping(jid, mapRow.pn_jid);
+                    return mapRow.pn_jid;
+                }
+                const { data: chatRow } = await supabase
+                    .from('whatsapp_chats')
+                    .select('chat_jid')
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('lid_jid', jid)
+                    .maybeSingle();
+                if (chatRow?.chat_jid && chatRow.chat_jid.endsWith('@s.whatsapp.net')) {
+                    registerLidMapping(jid, chatRow.chat_jid);
+                    return chatRow.chat_jid;
+                }
+            } catch {}
         }
     }
     return jid;
@@ -654,7 +792,7 @@ async function uploadMediaToStorage(msg, tenantId) {
     }
 }
 
-async function processMessage(msg) {
+async function processMessage(msg, { isRealtime = false } = {}) {
     if (!msg || !msg.message) return;
     const rawJid = msg.key?.remoteJid;
     if (!rawJid || rawJid === 'status@broadcast') return;
@@ -691,6 +829,7 @@ async function processMessage(msg) {
     }
 
     const timestamp = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+    const msgId = msg.key.id || `${canonicalJid}-${timestamp}`;
 
     let hasMedia = false;
     let mediaType = null;
@@ -708,15 +847,14 @@ async function processMessage(msg) {
 
     let messageStatus = 'RECEIVED';
     if (fromMe) {
-        if (msg.status === 4 || msg.status === 5 || msg.status === 'READ' || msg.status === 'PLAYED') messageStatus = 'READ';
-        else if (msg.status === 3 || msg.status === 'DELIVERY_ACK') messageStatus = 'DELIVERED';
-        else messageStatus = 'SENT';
+        const parsedStatus = normalizeWaStatus(msg.status) || 'SENT';
+        messageStatus = pickHigherStatus(parsedStatus, bestStatusCache.get(msgId));
     }
 
     const msgRecord = {
         tenant_id: TENANT_ID,
         chat_jid: canonicalJid,
-        message_id: msg.key.id || `${canonicalJid}-${timestamp}`,
+        message_id: msgId,
         from_me: fromMe,
         sender_jid: msg.key.participant ? resolveCanonicalJid({ remoteJid: msg.key.participant }) : null,
         text_content: text,
@@ -733,34 +871,130 @@ async function processMessage(msg) {
         created_at: new Date(timestamp).toISOString()
     };
 
-    batchFlusher.queueMessage(msgRecord);
+    if (isRealtime && supabase) {
+        try {
+            const { data: existingMsg } = await supabase
+                .from('whatsapp_messages')
+                .select('message_id, status')
+                .eq('tenant_id', TENANT_ID)
+                .eq('chat_jid', canonicalJid)
+                .eq('message_id', msgId)
+                .maybeSingle();
 
-    // Atualiza conversa no lote
-    batchFlusher.queueChat({
-        tenant_id: TENANT_ID,
-        chat_jid: canonicalJid,
-        lid_jid: isLid ? canonicalJid : (rawJid.endsWith('@lid') ? rawJid : null),
-        name: resolvedName,
-        push_name: pushName,
-        phone_number: phone,
-        chat_type: type,
-        last_message_text: text,
-        last_message_from_me: fromMe,
-        last_message_status: messageStatus,
-        last_message_ts: timestamp,
-        unread_count: fromMe ? 0 : 1,
-        updated_at: new Date().toISOString()
-    });
+            if (existingMsg) {
+                msgRecord.status = fromMe
+                    ? pickHigherStatus(existingMsg.status, messageStatus)
+                    : (existingMsg.status === 'READ' ? 'READ' : messageStatus);
+            }
 
-    // Se tiver mídia, dispara o upload em background sem bloquear o fluxo
+            await supabase
+                .from('whatsapp_messages')
+                .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
+
+            const { data: existingChat } = await supabase
+                .from('whatsapp_chats')
+                .select('chat_jid, name, push_name, unread_count, last_message_ts, last_message_id, last_message_status')
+                .eq('tenant_id', TENANT_ID)
+                .eq('chat_jid', canonicalJid)
+                .maybeSingle();
+
+            const prevTs = Number(existingChat?.last_message_ts || 0);
+            const isNewest = timestamp >= prevTs;
+            const prevUnread = Number(existingChat?.unread_count || 0);
+            const nextUnread = fromMe ? 0 : (!existingMsg ? prevUnread + 1 : prevUnread);
+
+            const lidCandidate = isLid ? canonicalJid : (rawJid.endsWith('@lid') ? rawJid : null);
+            const nowIso = new Date().toISOString();
+
+            if (existingChat) {
+                const chatPatch = {
+                    unread_count: nextUnread,
+                    updated_at: nowIso
+                };
+                if (lidCandidate) chatPatch.lid_jid = lidCandidate;
+                if (resolvedName && !isInvalidName(resolvedName, phone)) chatPatch.name = resolvedName;
+                if (pushName && !isInvalidName(pushName, phone)) chatPatch.push_name = pushName;
+                if (isNewest) {
+                    chatPatch.last_message_id = msgId;
+                    chatPatch.last_message_text = text;
+                    chatPatch.last_message_from_me = fromMe;
+                    chatPatch.last_message_status = (existingChat.last_message_id === msgId && fromMe)
+                        ? pickHigherStatus(existingChat.last_message_status, msgRecord.status)
+                        : msgRecord.status;
+                    chatPatch.last_message_ts = timestamp;
+                }
+                await supabase
+                    .from('whatsapp_chats')
+                    .update(chatPatch)
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('chat_jid', canonicalJid);
+            } else {
+                await supabase
+                    .from('whatsapp_chats')
+                    .upsert({
+                        tenant_id: TENANT_ID,
+                        chat_jid: canonicalJid,
+                        lid_jid: lidCandidate,
+                        name: resolvedName,
+                        push_name: pushName,
+                        phone_number: phone,
+                        chat_type: type,
+                        last_message_id: msgId,
+                        last_message_text: text,
+                        last_message_from_me: fromMe,
+                        last_message_status: msgRecord.status,
+                        last_message_ts: timestamp,
+                        unread_count: nextUnread,
+                        updated_at: nowIso
+                    }, { onConflict: 'tenant_id,chat_jid' });
+            }
+        } catch (rtErr) {
+            console.error('[processMessage Realtime] Erro:', rtErr.message);
+            batchFlusher.queueMessage(msgRecord);
+        }
+    } else {
+        batchFlusher.queueMessage(msgRecord);
+
+        // Atualiza conversa no lote sem chutar unread_count em histórico
+        batchFlusher.queueChat({
+            tenant_id: TENANT_ID,
+            chat_jid: canonicalJid,
+            lid_jid: isLid ? canonicalJid : (rawJid.endsWith('@lid') ? rawJid : null),
+            name: resolvedName,
+            push_name: pushName,
+            phone_number: phone,
+            chat_type: type,
+            last_message_id: msgId,
+            last_message_text: text,
+            last_message_from_me: fromMe,
+            last_message_status: messageStatus,
+            last_message_ts: timestamp,
+            updated_at: new Date().toISOString()
+        });
+    }
+
+    // Se tiver mídia, dispara o upload em background e atualiza apenas os metadados de mídia
     if (hasMedia) {
-        uploadMediaToStorage(msg, TENANT_ID).then(storageResult => {
-            if (storageResult?.mediaUrl) {
+        uploadMediaToStorage(msg, TENANT_ID).then(async (storageResult) => {
+            if (!storageResult?.mediaUrl) return;
+            if (isRealtime && supabase) {
+                await supabase
+                    .from('whatsapp_messages')
+                    .update({
+                        media_url: storageResult.mediaUrl,
+                        media_mime: storageResult.mime,
+                        media_filename: storageResult.fileName
+                    })
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('chat_jid', canonicalJid)
+                    .eq('message_id', msgRecord.message_id);
+            } else {
                 batchFlusher.queueMessage({
                     tenant_id: TENANT_ID,
                     chat_jid: canonicalJid,
                     message_id: msgRecord.message_id,
                     from_me: fromMe,
+                    status: msgRecord.status,
                     text_content: text,
                     timestamp_ms: timestamp,
                     has_media: true,
@@ -808,8 +1042,14 @@ async function connectToWhatsApp() {
                 sock.ev.removeAllListeners('connection.update');
                 sock.ev.removeAllListeners('creds.update');
                 sock.ev.removeAllListeners('lid-mapping.update');
-                sock.ev.removeAllListeners('messages.upsert');
                 sock.ev.removeAllListeners('contacts.upsert');
+                sock.ev.removeAllListeners('contacts.update');
+                sock.ev.removeAllListeners('messaging-history.set');
+                sock.ev.removeAllListeners('messages.upsert');
+                sock.ev.removeAllListeners('messages.update');
+                sock.ev.removeAllListeners('message-receipt.update');
+                sock.ev.removeAllListeners('chats.update');
+                sock.ev.removeAllListeners('chats.upsert');
                 sock.end();
             } catch (e) {}
             sock = null;
@@ -1009,10 +1249,10 @@ async function connectToWhatsApp() {
             contacts.forEach(handleContact);
         }
 
-        // 3. Processar Mensagens
+        // 3. Processar Mensagens Históricas
         if (messages && Array.isArray(messages)) {
             for (const msg of messages) {
-                await processMessage(msg);
+                await processMessage(msg, { isRealtime: false });
             }
         }
 
@@ -1067,49 +1307,177 @@ async function connectToWhatsApp() {
     sock.ev.on('messages.upsert', async (m) => {
         try {
             if (!m?.messages || !Array.isArray(m.messages)) return;
+            const isRealtime = m.type === 'notify';
             for (const msg of m.messages) {
-                await processMessage(msg);
+                await processMessage(msg, { isRealtime });
             }
         } catch (e) {
             console.error('[messages.upsert] Erro:', e.message);
         }
     });
 
-    // Atualização de Status de Mensagens (Lida, Entregue)
-    const updateMessageStatus = async (msgId, rawRemoteJid, statusStr) => {
-        if (!msgId || !statusStr) return;
-        const canJid = resolveCanonicalJid({ remoteJid: rawRemoteJid });
+    // Sincronização de contagem de não lidas em tempo real (ex.: conversa lida no aparelho celular)
+    const syncChatUnreadUpdates = async (updates) => {
+        if (!Array.isArray(updates) || !supabase) return;
+        for (const u of updates) {
+            try {
+                if (!u?.id || u.id === 'status@broadcast' || typeof u.unreadCount !== 'number') continue;
+                const rawJid = u.id.replace(/:.*@/, '@');
+                const canJid = (await resolveCanonicalJidAsync(rawJid)) || rawJid;
+                const nextUnread = Math.max(0, Number(u.unreadCount));
+                await supabase
+                    .from('whatsapp_chats')
+                    .update({
+                        unread_count: nextUnread,
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('tenant_id', TENANT_ID)
+                    .or(`chat_jid.eq.${canJid},lid_jid.eq.${rawJid},chat_jid.eq.${rawJid}`);
+            } catch (e) {
+                console.error('[chats.update] Erro ao sincronizar unread_count:', e.message);
+            }
+        }
+    };
+
+    sock.ev.on('chats.update', syncChatUnreadUpdates);
+    sock.ev.on('chats.upsert', syncChatUnreadUpdates);
+
+    // Atualização de Status de Mensagens Enviadas (Lida, Entregue) — ordem monotônica estrita
+    const updateOutgoingMessageStatus = async (msgId, rawRemoteJid, nextStatus, keyObj = null, attempt = 0) => {
+        if (!msgId || !nextStatus) return;
+        recordBestStatus(msgId, nextStatus);
+        const allowedPrev = allowedPreviousStatuses(nextStatus);
+        if (allowedPrev.length === 0) return;
+
+        const canJid = (await resolveCanonicalJidAsync(keyObj || { remoteJid: rawRemoteJid })) || rawRemoteJid;
+
+        if (batchFlusher?.messagesMap) {
+            for (const [k, queued] of batchFlusher.messagesMap.entries()) {
+                if (queued.message_id === msgId && queued.from_me) {
+                    queued.status = pickHigherStatus(queued.status, nextStatus);
+                    batchFlusher.messagesMap.set(k, queued);
+                }
+            }
+        }
+
+        if (!supabase) return;
 
         try {
-            // 1. Atualiza na tabela de mensagens
+            const { data: updatedRows, error: upErr } = await supabase
+                .from('whatsapp_messages')
+                .update({ status: nextStatus })
+                .eq('tenant_id', TENANT_ID)
+                .eq('message_id', msgId)
+                .eq('from_me', true)
+                .in('status', allowedPrev)
+                .select('chat_jid, timestamp_ms, message_id, status');
+
+            if (upErr) {
+                console.error('[updateOutgoingMessageStatus] Erro:', upErr.message);
+                return;
+            }
+
+            let targetRow = updatedRows?.[0] || null;
+            if (!targetRow) {
+                const { data: existingRow } = await supabase
+                    .from('whatsapp_messages')
+                    .select('chat_jid, timestamp_ms, message_id, from_me, status')
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('message_id', msgId)
+                    .maybeSingle();
+
+                if (!existingRow && attempt < 2) {
+                    setTimeout(() => {
+                        updateOutgoingMessageStatus(msgId, rawRemoteJid, nextStatus, keyObj, attempt + 1);
+                    }, 450);
+                    return;
+                }
+                if (!existingRow || !existingRow.from_me) return;
+                targetRow = existingRow;
+            }
+
+            const effectiveStatus = pickHigherStatus(targetRow.status, nextStatus);
+            const resolvedChatJid = targetRow.chat_jid || canJid;
+
+            const { data: chatRow } = await supabase
+                .from('whatsapp_chats')
+                .select('chat_jid, last_message_id, last_message_from_me, last_message_ts, last_message_status')
+                .eq('tenant_id', TENANT_ID)
+                .or(`chat_jid.eq.${resolvedChatJid},lid_jid.eq.${canJid},chat_jid.eq.${rawRemoteJid}`)
+                .maybeSingle();
+
+            if (
+                chatRow &&
+                chatRow.last_message_from_me === true &&
+                (chatRow.last_message_id === msgId || Number(targetRow.timestamp_ms || 0) >= Number(chatRow.last_message_ts || 0))
+            ) {
+                const finalChatStatus = pickHigherStatus(chatRow.last_message_status, effectiveStatus);
+                if (finalChatStatus !== chatRow.last_message_status) {
+                    await supabase
+                        .from('whatsapp_chats')
+                        .update({
+                            last_message_status: finalChatStatus,
+                            updated_at: new Date().toISOString()
+                        })
+                        .eq('tenant_id', TENANT_ID)
+                        .eq('chat_jid', chatRow.chat_jid);
+                }
+            }
+        } catch (e) {
+            console.error('[updateOutgoingMessageStatus] Exceção:', e.message);
+        }
+    };
+
+    // Quando outro dispositivo nosso (ex.: iPhone) lê uma mensagem recebida de um cliente
+    const handleOwnDeviceReadIncoming = async (msgId, rawRemoteJid, keyObj = null) => {
+        if (!msgId || !supabase) return;
+        const canJid = (await resolveCanonicalJidAsync(keyObj || { remoteJid: rawRemoteJid })) || rawRemoteJid;
+        try {
             await supabase
                 .from('whatsapp_messages')
-                .update({ status: statusStr })
+                .update({ status: 'READ' })
                 .eq('tenant_id', TENANT_ID)
-                .eq('message_id', msgId);
+                .eq('message_id', msgId)
+                .eq('from_me', false);
 
-            // 2. Atualiza na lista de conversas para refletir o status de leitura/entrega (ticks)
-            await supabase
+            const { data: chatRow } = await supabase
                 .from('whatsapp_chats')
-                .update({ 
-                    last_message_status: statusStr,
-                    updated_at: new Date().toISOString()
-                })
+                .select('chat_jid, last_message_id, last_message_from_me, unread_count')
                 .eq('tenant_id', TENANT_ID)
-                .or(`chat_jid.eq.${canJid},chat_jid.eq.${rawRemoteJid}`);
+                .or(`chat_jid.eq.${canJid},lid_jid.eq.${canJid},chat_jid.eq.${rawRemoteJid}`)
+                .maybeSingle();
+
+            if (chatRow) {
+                const patch = { updated_at: new Date().toISOString() };
+                if (chatRow.unread_count > 0 && chatRow.last_message_id === msgId) {
+                    patch.unread_count = 0;
+                }
+                if (chatRow.last_message_from_me === false && chatRow.last_message_id === msgId) {
+                    patch.last_message_status = 'READ';
+                }
+                if (Object.keys(patch).length > 1) {
+                    await supabase
+                        .from('whatsapp_chats')
+                        .update(patch)
+                        .eq('tenant_id', TENANT_ID)
+                        .eq('chat_jid', chatRow.chat_jid);
+                }
+            }
         } catch (e) {
-            console.error('[updateMessageStatus] Erro:', e.message);
+            console.error('[handleOwnDeviceReadIncoming] Erro:', e.message);
         }
     };
 
     sock.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
         for (const { key, update } of updates) {
-            if (update?.status !== undefined) {
-                let s = 'SENT';
-                if (update.status === 4 || update.status === 5) s = 'READ';
-                else if (update.status === 3) s = 'DELIVERED';
-                updateMessageStatus(key.id, key.remoteJid, s);
+            if (!key?.id || update?.status === undefined) continue;
+            const nextStatus = normalizeWaStatus(update.status);
+            if (!nextStatus) continue;
+            if (key.fromMe === true) {
+                updateOutgoingMessageStatus(key.id, key.remoteJid, nextStatus, key);
+            } else if (nextStatus === 'READ' || nextStatus === 'PLAYED') {
+                handleOwnDeviceReadIncoming(key.id, key.remoteJid, key);
             }
         }
     });
@@ -1117,10 +1485,18 @@ async function connectToWhatsApp() {
     sock.ev.on('message-receipt.update', (receiptUpdates) => {
         if (!Array.isArray(receiptUpdates)) return;
         for (const { key, receipt } of receiptUpdates) {
-            const isRead = Boolean(receipt.readTimestamp || (receipt.readTimestamp && Number(receipt.readTimestamp) > 0));
-            const isDelivered = Boolean(receipt.receiptTimestamp || (receipt.receiptTimestamp && Number(receipt.receiptTimestamp) > 0));
-            const s = isRead ? 'READ' : (isDelivered ? 'DELIVERED' : 'SENT');
-            updateMessageStatus(key.id, key.remoteJid, s);
+            if (!key?.id || !receipt) continue;
+            const isPlayed = toEpochSeconds(receipt.playedTimestamp) > 0;
+            const isRead = toEpochSeconds(receipt.readTimestamp) > 0;
+            const isDelivered = toEpochSeconds(receipt.receiptTimestamp) > 0;
+            if (!isPlayed && !isRead && !isDelivered) continue;
+
+            const nextStatus = isPlayed ? 'PLAYED' : (isRead ? 'READ' : 'DELIVERED');
+            if (key.fromMe === true) {
+                updateOutgoingMessageStatus(key.id, key.remoteJid, nextStatus, key);
+            } else if (isRead || isPlayed) {
+                handleOwnDeviceReadIncoming(key.id, key.remoteJid, key);
+            }
         }
     });
     } finally {
@@ -1162,11 +1538,15 @@ app.get('/api/whatsapp/chats', async (req, res) => {
             if (!error && data && data.length > 0) {
                 const list = data.map(c => ({
                     id: c.chat_jid,
+                    lidJid: c.lid_jid || null,
                     name: c.name || c.push_name || null,
                     pushName: c.push_name || null,
                     phoneNumber: c.phone_number || (c.chat_jid.endsWith('@s.whatsapp.net') ? c.chat_jid.split('@')[0] : null),
                     type: c.chat_type,
                     lastMessage: c.last_message_text || 'Conversa sincronizada',
+                    lastMessageId: c.last_message_id || null,
+                    lastMessageFromMe: Boolean(c.last_message_from_me),
+                    lastMessageStatus: c.last_message_status || null,
                     timestamp: Number(c.last_message_ts),
                     unreadCount: c.unread_count || 0
                 }));
@@ -1313,51 +1693,68 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
             return res.status(400).json({ error: 'chatJid válido é obrigatório.' });
         }
 
-        const canonicalJid = await resolveCanonicalJidAsync(chatJid);
+        const canonicalJid = (await resolveCanonicalJidAsync(chatJid)) || chatJid;
 
-        // 1. Zera contador no Supabase (whatsapp_chats)
-        await supabase
-            .from('whatsapp_chats')
-            .update({ 
-                unread_count: 0,
-                updated_at: new Date().toISOString()
-            })
-            .eq('tenant_id', TENANT_ID)
-            .or(`chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}`);
+        if (supabase) {
+            // 1. Zera contador no Supabase (whatsapp_chats) e só marca last_message_status como READ se a última msg for recebida
+            await supabase
+                .from('whatsapp_chats')
+                .update({
+                    unread_count: 0,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('tenant_id', TENANT_ID)
+                .or(`chat_jid.eq.${canonicalJid},lid_jid.eq.${chatJid},chat_jid.eq.${chatJid}`);
+
+            await supabase
+                .from('whatsapp_chats')
+                .update({
+                    last_message_status: 'READ',
+                    updated_at: new Date().toISOString()
+                })
+                .eq('tenant_id', TENANT_ID)
+                .eq('last_message_from_me', false)
+                .or(`chat_jid.eq.${canonicalJid},lid_jid.eq.${chatJid},chat_jid.eq.${chatJid}`);
+        }
 
         // Zera no batchFlusher em memória se houver
         if (batchFlusher?.chatsMap) {
-            if (batchFlusher.chatsMap.has(canonicalJid)) {
-                const c = batchFlusher.chatsMap.get(canonicalJid);
-                c.unread_count = 0;
-                batchFlusher.chatsMap.set(canonicalJid, c);
-            }
-            if (batchFlusher.chatsMap.has(chatJid)) {
-                const c = batchFlusher.chatsMap.get(chatJid);
-                c.unread_count = 0;
-                batchFlusher.chatsMap.set(chatJid, c);
+            for (const keyJid of [canonicalJid, chatJid]) {
+                if (batchFlusher.chatsMap.has(keyJid)) {
+                    const c = batchFlusher.chatsMap.get(keyJid);
+                    c.unread_count = 0;
+                    if (c.last_message_from_me === false) {
+                        c.last_message_status = 'READ';
+                    }
+                    batchFlusher.chatsMap.set(keyJid, c);
+                }
             }
         }
 
         // 2. Se o WhatsApp estiver conectado, envia confirmação de leitura oficial (Baileys)
         if (sock && connectionStatus === 'connected') {
-            const { data: unreadMsgs } = await supabase
+            const { data: unreadMsgs } = supabase ? await supabase
                 .from('whatsapp_messages')
-                .select('message_id, from_me, raw_key, timestamp_ms')
+                .select('message_id, from_me, raw_key, timestamp_ms, status')
                 .eq('tenant_id', TENANT_ID)
                 .or(`chat_jid.eq.${canonicalJid},chat_jid.eq.${chatJid}`)
                 .eq('from_me', false)
+                .neq('status', 'READ')
                 .order('timestamp_ms', { ascending: false })
-                .limit(30);
+                .limit(30) : { data: [] };
 
             if (unreadMsgs && unreadMsgs.length > 0) {
-                const keysToRead = unreadMsgs.map(m => m.raw_key || {
-                    remoteJid: chatJid,
-                    fromMe: false,
-                    id: m.message_id
+                const keysToRead = unreadMsgs.map(m => {
+                    const rk = m.raw_key || {};
+                    return {
+                        remoteJid: rk.remoteJid || chatJid,
+                        fromMe: false,
+                        id: rk.id || m.message_id,
+                        ...(rk.participant ? { participant: rk.participant } : {})
+                    };
                 });
 
-                // A) Envia recibo de leitura para os remetentes (double blue tick)
+                // A) Envia recibo de leitura para os remetentes
                 if (typeof sock.readMessages === 'function') {
                     try {
                         await sock.readMessages(keysToRead);
@@ -1369,7 +1766,7 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                 // B) Modifica estado do chat para lido no WhatsApp (sincroniza com celular e WhatsApp Web)
                 if (typeof sock.chatModify === 'function') {
                     try {
-                        await sock.chatModify({ 
+                        await sock.chatModify({
                             markRead: true,
                             lastMessages: unreadMsgs.map(m => ({
                                 key: m.raw_key || { remoteJid: chatJid, fromMe: false, id: m.message_id },
@@ -1385,20 +1782,21 @@ app.post('/api/whatsapp/mark-read', async (req, res) => {
                     }
                 }
 
-                // Atualiza status local para 'READ' nas mensagens no banco
+                // Atualiza status local para 'READ' APENAS nas mensagens recebidas (from_me = false)
                 const msgIds = unreadMsgs.map(m => m.message_id);
-                await supabase
-                    .from('whatsapp_messages')
-                    .update({ status: 'READ' })
-                    .eq('tenant_id', TENANT_ID)
-                    .in('message_id', msgIds);
-            } else {
-                if (typeof sock.chatModify === 'function') {
-                    try {
-                        await sock.chatModify({ markRead: true }, chatJid);
-                    } catch (e) {
-                        console.error('[mark-read] Erro fallback chatModify:', e.message);
-                    }
+                if (supabase && msgIds.length > 0) {
+                    await supabase
+                        .from('whatsapp_messages')
+                        .update({ status: 'READ' })
+                        .eq('tenant_id', TENANT_ID)
+                        .eq('from_me', false)
+                        .in('message_id', msgIds);
+                }
+            } else if (typeof sock.chatModify === 'function') {
+                try {
+                    await sock.chatModify({ markRead: true }, chatJid);
+                } catch (e) {
+                    console.error('[mark-read] Erro fallback chatModify:', e.message);
                 }
             }
         }
@@ -1452,17 +1850,20 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
         }
 
         const timestamp = Date.now();
-        const canJid = resolveCanonicalJid(sentMsg.key) || jid;
+        const canJid = (await resolveCanonicalJidAsync(sentMsg.key)) || (await resolveCanonicalJidAsync(jid)) || jid;
+        const msgId = sentMsg.key.id;
+        const initialStatus = pickHigherStatus('SENT', bestStatusCache.get(msgId));
+        recordBestStatus(msgId, initialStatus);
 
-        // Persiste via batchFlusher
+        const textContent = message || (documentName ? `📄 ${documentName}` : '[Documento]');
         const msgRecord = {
             tenant_id: TENANT_ID,
             chat_jid: canJid,
-            message_id: sentMsg.key.id,
+            message_id: msgId,
             from_me: true,
-            text_content: message || (documentName ? `📄 ${documentName}` : '[Documento]'),
+            text_content: textContent,
             timestamp_ms: timestamp,
-            status: 'SENT',
+            status: initialStatus,
             has_media: Boolean(documentUrl),
             media_type: documentUrl ? 'document' : null,
             media_url: documentUrl || null,
@@ -1470,19 +1871,64 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
             raw_message: sentMsg.message,
             created_at: new Date(timestamp).toISOString()
         };
-        batchFlusher.queueMessage(msgRecord);
 
-        batchFlusher.queueChat({
-            tenant_id: TENANT_ID,
-            chat_jid: canJid,
-            last_message_text: msgRecord.text_content,
-            last_message_from_me: true,
-            last_message_status: 'SENT',
-            last_message_ts: timestamp,
-            updated_at: new Date().toISOString()
+        // Persistência IMEDIATA para evitar race condition com ACKs DELIVERY_ACK que chegam em < 200ms
+        if (supabase) {
+            try {
+                await supabase
+                    .from('whatsapp_messages')
+                    .upsert(msgRecord, { onConflict: 'tenant_id,chat_jid,message_id' });
+
+                const { data: existingChat } = await supabase
+                    .from('whatsapp_chats')
+                    .select('chat_jid')
+                    .eq('tenant_id', TENANT_ID)
+                    .eq('chat_jid', canJid)
+                    .maybeSingle();
+
+                const chatMeta = {
+                    last_message_id: msgId,
+                    last_message_text: textContent,
+                    last_message_from_me: true,
+                    last_message_status: initialStatus,
+                    last_message_ts: timestamp,
+                    unread_count: 0,
+                    updated_at: new Date().toISOString()
+                };
+
+                if (existingChat) {
+                    await supabase
+                        .from('whatsapp_chats')
+                        .update(chatMeta)
+                        .eq('tenant_id', TENANT_ID)
+                        .eq('chat_jid', canJid);
+                } else {
+                    const isLid = canJid.endsWith('@lid');
+                    await supabase
+                        .from('whatsapp_chats')
+                        .upsert({
+                            tenant_id: TENANT_ID,
+                            chat_jid: canJid,
+                            phone_number: isLid ? null : canJid.split('@')[0],
+                            chat_type: getChatType(canJid),
+                            ...chatMeta
+                        }, { onConflict: 'tenant_id,chat_jid' });
+                }
+            } catch (dbErr) {
+                console.error('[send-message] Erro persistência imediata:', dbErr.message);
+                batchFlusher.queueMessage(msgRecord);
+            }
+        } else {
+            batchFlusher.queueMessage(msgRecord);
+        }
+
+        res.json({
+            success: true,
+            messageId: msgId,
+            chatJid: canJid,
+            status: initialStatus,
+            timestamp
         });
-
-        res.json({ success: true, messageId: sentMsg.key.id });
     } catch (err) {
         console.error('Erro ao enviar mensagem:', err);
         res.status(500).json({ error: 'Erro ao disparar mensagem: ' + err.message });
